@@ -18,4 +18,5 @@ textarea,select,input[type=datetime-local]{width:100%;background:#0a0c16;color:v
 .note{border-left:3px solid var(--gold);padding:6px 10px;margin:8px 0;background:var(--panel);border-radius:0 12px 12px 0}
 details{margin:10px 0}summary{color:var(--mute)}pre{white-space:pre-wrap;font-size:12px;background:var(--panel);padding:10px;border-radius:12px;max-height:240px;overflow:auto}
 .toast{position:fixed;left:14px;right:14px;bottom:calc(20px + env(safe-area-inset-bottom));background:#1b2036;border:1px solid var(--gold);border-radius:14px;padding:12px 14px;z-index:20}
+.chatlog{margin:10px 0}.msg{border-radius:14px;padding:8px 12px;margin:8px 0;max-width:92%}.msg.me{background:#1b2036;margin-left:auto;border:1px solid var(--line)}.msg.ai{background:var(--panel);border-left:3px solid var(--gold)}.msg .txt{white-space:pre-wrap;word-break:break-word}.row.wrap>.card{flex:1 1 100%}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}

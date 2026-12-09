@@ -4,7 +4,7 @@
   /* Two ways to reach the PC, never mixed: the same Wi-Fi (the page comes from the PC itself; a key, plain requests) or the internet (the page comes from GitHub Pages; a pairing secret, an encrypted mailbox on a free relay, see mailbox.js). */
   var LS = (function () { try { localStorage.setItem("pk_t", "1"); localStorage.removeItem("pk_t"); return localStorage; } catch (e) { var m = {}; return { getItem: function (k) { return m[k] || null; }, setItem: function (k, v) { m[k] = String(v); }, removeItem: function (k) { delete m[k]; } }; } })();
   var app = document.getElementById("app"), KEY = LS.getItem("pk_key") || "", MBS = LS.getItem("pk_mb") || "", PC = LS.getItem("pk_pc") || "";
-  var S = { view: "films", films: null, film: null, tasks: null, projects: null, hello: null, timer: 0 };
+  var S = { view: "films", films: null, film: null, tasks: null, projects: null, hello: null, chat: null, draft: "", timer: 0 };
   function adopt(txt) {                                                   // a pairing link (opened, or pasted): the key / secret came after '#', the part no server ever sees; it is kept on this phone only
     var k = /[#&]k=([\w-]+)/.exec(txt), s = /[#&]s=([\w-]+)/.exec(txt), p = /[#&]pc=([^&]+)/.exec(txt);
     if (!k && !s) return false;
@@ -16,10 +16,10 @@
   }
   if (location.hash) { adopt(location.hash); history.replaceState(null, "", location.pathname); }
   window.addEventListener("hashchange", function () { if (adopt(location.hash)) { history.replaceState(null, "", location.pathname); location.reload(); } else if (location.hash) history.replaceState(null, "", location.pathname); });
-  var MB = null, VW = {};                                                 // the mailbox (made when first needed) and the voice notes waiting for their words
+  var MB = null, VW = {}, IW = {};                                        // the mailbox (made when first needed), the voice notes waiting for their words, the notes waiting for Claude's clean-up
   function paired() { return !!(KEY || MBS); }
   function mailbox() {
-    if (!MB) { MB = new PKMailbox.Mailbox(MBS); MB.onpush(function (b) { if (b && b.kind === "voice_done" && VW[b.id]) VW[b.id](b); }); MB.start(); document.addEventListener("visibilitychange", function () { if (!document.hidden && MB) MB.poke(); }); }
+    if (!MB) { MB = new PKMailbox.Mailbox(MBS); MB.onpush(function (b) { if (!b) return; if (b.kind === "voice_done" && VW[b.id]) VW[b.id](b); else if (b.kind === "interpret_done" && IW[b.id]) IW[b.id](b); else if (b.kind === "chat_done" && S.view === "chat" && S.chat && S.chat.id === b.id) refreshChat(true); }); MB.start(); document.addEventListener("visibilitychange", function () { if (!document.hidden && MB) MB.poke(); }); }
     return MB;
   }
 
@@ -52,7 +52,7 @@
     var ok = window.isSecureContext && navigator.mediaDevices && window.MediaRecorder;
     var btn = h("button", { class: "btn", type: "button" }, "🎙 Speak"), label = btn.textContent;
     function busy(on, t) { btn.disabled = on; btn.textContent = on ? t : label; btn.classList.remove("rec"); }
-    function words(v) { busy(false); if (v.state === "done") { box.value = (box.value.trim() ? box.value.trim() + " " : "") + v.text; box.focus(); } else toast(v.error || "Could not turn that into text."); }
+    function words(v) { busy(false); if (v.note) toast(v.note); if (v.state === "done") { box.value = (box.value.trim() ? box.value.trim() + " " : "") + v.text; box.dispatchEvent(new Event("input")); box.focus(); } else toast(v.error || "Could not turn that into text."); }
     function sendMB(blob, ext) {                                // over the internet: the recording goes as one sealed file; the words come back as a push (asked for as a fallback if none comes)
       busy(true, "Turning your voice into text...");
       blob.arrayBuffer().then(function (ab) { return callMB("voice", { ext: ext, lang: lang() }, new Uint8Array(ab), 120000); }).then(function (r) {
@@ -70,7 +70,7 @@
         call("voice", { audio: String(fr.result).split(",")[1] || "", ext: ext, lang: lang() }).then(function (r) {
           var n = 0; (function tick() { call("voice_status", { id: r.id }).then(function (v) {
             if (v.state === "working" && n++ < 150) return setTimeout(tick, 1500);
-            busy(false); if (v.state === "done") { box.value = (box.value.trim() ? box.value.trim() + " " : "") + v.text; box.focus(); } else toast(v.error || "Could not turn that into text.");
+            busy(false); if (v.note) toast(v.note); if (v.state === "done") { box.value = (box.value.trim() ? box.value.trim() + " " : "") + v.text; box.dispatchEvent(new Event("input")); box.focus(); } else toast(v.error || "Could not turn that into text.");
           }).catch(function (e) { busy(false); fail(e); }); })();
         }).catch(function (e) { busy(false); fail(e); });
       }; fr.readAsDataURL(blob);
@@ -94,6 +94,54 @@
     return btn;
   }
 
+  /* ---- "Clean up with Claude": the PC's own Claude (no tools) reads ONE note and repairs mis-heard words; the person chooses what to keep */
+  function can(f) { return !!(S.hello && S.hello.features && S.hello.features.indexOf(f) >= 0); }
+  function tidy(ta, filmId, lang) {
+    var out = h("div", null), btn = h("button", { class: "btn small", type: "button" }, "✨ Clean up with Claude");
+    function show(v) {
+      out.textContent = ""; if (v.state !== "done") return toast(v.error || "Claude could not clean this up just now. The words as heard are still there.");
+      if (!v.clean) { out.textContent = "Claude found nothing to change."; return; }
+      out.appendChild(h("div", { class: "card" }, h("div", { class: "mute small" }, "Cleaned up"), h("div", null, v.clean), v.english ? h("div", { class: "mute small" }, "In English") : null, v.english ? h("div", null, v.english) : null,
+        v.unsure && v.unsure.length ? h("div", { class: "mute small" }, "Look at these words: " + v.unsure.join(", ")) : null,
+        h("div", { class: "row wrap" }, h("button", { class: "btn primary small", onclick: function () { ta.value = v.clean + (v.english ? "\n(In English: " + v.english + ")" : ""); ta.dispatchEvent(new Event("input")); out.textContent = ""; } }, "Use this"), h("button", { class: "btn small", onclick: function () { out.textContent = ""; } }, "Keep mine"))));
+    }
+    btn.onclick = function () {
+      var t = ta.value.trim(); if (!t) return toast("Write or speak the note first.");
+      btn.disabled = true; out.textContent = "Claude is reading the note...";
+      call("interpret", { id: filmId, text: t, lang: lang.value }).then(function (r) {
+        var id = r.id, done = false, n = 0, t0 = Date.now();
+        function fin(v) { if (done) return; done = true; delete IW[id]; btn.disabled = false; show(v); }
+        IW[id] = fin;
+        (function ask() { if (done) return; if (Date.now() - t0 > 240000) return fin({ state: "failed", error: "Claude did not answer. Try again." }); setTimeout(function () { if (done) return; call("interpret_status", { id: id }).then(function (v) { if (v.state === "working") ask(); else fin(v); }).catch(function () { ask(); }); }, n++ ? (MBS ? 10000 : 2000) : (MBS ? 20000 : 3000)); })();
+      }).catch(function (e) { btn.disabled = false; out.textContent = ""; fail(e); });
+    };
+    return [btn, out];
+  }
+
+  /* ---- the film's own chat with Claude (the same conversation the PC shows): speak or type, check the words, send */
+  function langSelect() { return h("select", { "aria-label": "Language of your voice note" }, [["", "Any language"], ["ml", "Malayalam"], ["en", "English"], ["hi", "Hindi"], ["ta", "Tamil"]].map(function (o) { return h("option", { value: o[0] }, o[1]); })); }
+  function chat() {
+    var c = S.chat; if (!c) return h("p", { class: "mute" }, "Loading...");
+    var ta = h("textarea", { rows: 4, placeholder: "Tell Claude what to change... (speak it, or type it)", "aria-label": "Your message to Claude" }), lang = langSelect(); ta.value = S.draft || ""; ta.oninput = function () { S.draft = ta.value; };
+    var sp = voice(ta, function () { return lang.value; }, null), log = h("div", { class: "chatlog" });
+    c.messages.forEach(function (m) { log.appendChild(h("div", { class: "msg " + (m.role === "you" ? "me" : "ai") }, h("div", { class: "mute small" }, m.role === "you" ? "You" : "Claude"), h("div", { class: "txt" }, m.text))); });
+    if (!c.messages.length) log.appendChild(h("p", { class: "mute" }, "Nothing said yet."));
+    return h("div", null, h("button", { class: "link", onclick: function () { S.draft = ta.value; openFilm(c.id); } }, "‹ Back to the film"), h("h2", null, c.name),
+      h("p", { class: "mute small" }, "This is the film's own chat with Claude, the same one the PC shows. Your words are written out here first: check them, then send."), log,
+      c.busy ? h("p", { class: "mute" }, "Claude is working" + (c.activity ? ": " + c.activity : "...") + " The answer appears here when it is ready.") : null,
+      h("div", { class: "card" }, ta, h("div", { class: "row wrap" }, sp, lang, can("interpret") ? tidy(ta, c.id, lang) : null),
+        h("button", { class: "btn primary wide", onclick: function () {
+          var t = ta.value.trim(); if (!t) return toast("Write or speak a message first."); if (c.busy) return toast("Claude is still working on the last message. Wait for it.");
+          once(this, function () { return call("chat_send", { id: c.id, text: t }).then(function () { S.draft = ""; toast("Sent to Claude."); return refreshChat(true); }).catch(fail); });
+        } }, "Send to Claude")),
+      h("button", { class: "btn small", onclick: function () { refreshChat(true); } }, "Refresh"));
+  }
+  function refreshChat(force) {
+    var c = S.chat, q = S.seq; if (!c) return Promise.resolve();
+    return call("chat", { id: c.id }).then(function (r) { if (q !== S.seq || S.view !== "chat" || !S.chat || S.chat.id !== r.id) return; var a = document.activeElement; S.chat = r; if (force || !(a && a.tagName === "TEXTAREA")) render(); }).catch(function () {});
+  }
+  function openChat(id) { var q = S.seq = (S.seq || 0) + 1; S.view = "chat"; S.chat = null; render(); call("chat", { id: id }).then(function (r) { if (q !== S.seq) return; S.chat = r; render(); }).catch(function (e) { if (q !== S.seq) return; openFilm(id); fail(e); }); }
+
   /* ---- screens */
   function pairing() {
     var box = h("input", { type: "text", placeholder: "Paste the pairing link here", "aria-label": "Pairing link" });
@@ -103,7 +151,7 @@
   function header() {
     var tabs = [["films", "Films"], ["tasks", "Tasks"], ["phone", "Phone"]];
     return h("div", { class: "top" }, h("div", { class: "brand" }, "Parakkat Studio", S.hello ? h("span", { class: "mute" }, " · " + S.hello.pc) : null),
-      h("nav", null, tabs.map(function (t) { return h("button", { class: "tab" + (S.view === t[0] || (t[0] === "films" && S.view === "film") ? " on" : ""), onclick: function () { go(t[0]); } }, t[1]); })));
+      h("nav", null, tabs.map(function (t) { return h("button", { class: "tab" + (S.view === t[0] || (t[0] === "films" && (S.view === "film" || S.view === "chat")) ? " on" : ""), onclick: function () { go(t[0]); } }, t[1]); })));
   }
   function films() {
     var box = h("div", null, h("div", { class: "row" }, h("h2", null, "Finished films"), h("button", { class: "btn small", onclick: function () { S.films = null; S.filmsAt = 0; load(); } }, "Refresh")));
@@ -140,8 +188,9 @@
       h("div", { class: "row wrap" }, h("button", { class: "btn" + (vd && vd.ok ? " on" : ""), onclick: function () { once(this, function () { return call("verdict", { id: f.id, ok: true }).then(function () { toast("Marked: looks good."); openFilm(f.id); }).catch(fail); }); } }, "👍 Looks good"),
         h("button", { class: "btn" + (vd && !vd.ok ? " on" : ""), onclick: function () { once(this, function () { return call("verdict", { id: f.id, ok: false }).then(function () { toast("Marked: needs changes."); openFilm(f.id); }).catch(fail); }); } }, "✏ Needs changes")),
       h("h3", null, "Notes"), list, unsent || (f.notes || []).some(function (n) { return n.kind === "note"; }) ? null : h("p", { class: "mute" }, "No notes yet."),
-      h("div", { class: "card" }, h("div", { class: "row wrap" }, pinChip, h("button", { class: "btn small", onclick: function () { setPin(vid.currentTime); } }, "Pin the time shown"), h("button", { class: "btn small", onclick: function () { setPin(null); } }, "No time")), ta, h("div", { class: "row wrap" }, sp, lang),
+      h("div", { class: "card" }, h("div", { class: "row wrap" }, pinChip, h("button", { class: "btn small", onclick: function () { setPin(vid.currentTime); } }, "Pin the time shown"), h("button", { class: "btn small", onclick: function () { setPin(null); } }, "No time")), ta, h("div", { class: "row wrap" }, sp, lang, can("interpret") ? tidy(ta, f.id, lang) : null),
         h("button", { class: "btn primary", onclick: function () { once(this, function () { return call("note", { id: f.id, text: ta.value, at: pin }).then(function () { toast("Note saved."); openFilm(f.id); }).catch(fail); }); } }, "Save note")),
+      can("chat") ? h("button", { class: "btn wide", onclick: function () { openChat(f.id); } }, "💬 Talk to Claude about this film") : null,
       unsent ? h("button", { class: "btn primary wide", onclick: function () { if (!confirm("Send " + unsent + " note(s) to Claude now? Claude will start working on this film.")) return; once(this, function () { return call("send_notes", { id: f.id }).then(function (r) { toast(r.message); openFilm(f.id); }).catch(fail); }); } }, "Send " + unsent + " note" + (unsent > 1 ? "s" : "") + " to Claude") : null);
   }
   var STATUS = { waiting: "Waiting", running: "Starting", done: "Started", failed: "Could not start", missed: "Missed (the Studio was off)", cancelled: "Cancelled" };
@@ -171,7 +220,8 @@
   function render() {
     clearInterval(S.timer); app.innerHTML = "";
     if (!paired()) return app.appendChild(pairing());
-    app.appendChild(header()); app.appendChild(S.view === "films" ? films() : S.view === "film" ? film() : S.view === "tasks" ? tasks() : phone());
+    app.appendChild(header()); app.appendChild(S.view === "films" ? films() : S.view === "film" ? film() : S.view === "chat" ? chat() : S.view === "tasks" ? tasks() : phone());
+    if (S.view === "chat" && S.chat && S.chat.busy) S.timer = setInterval(function () { if (!document.hidden) refreshChat(false); }, MBS ? 90000 : 5000);          // while Claude works: asked for now and then (over the internet a push arrives as well, so rarely)
     if (S.view === "tasks") S.timer = setInterval(function () { var a = document.activeElement; if (document.hidden || (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName))) return; call("tasks").then(function (r) { S.tasks = r.tasks; render(); }).catch(function () {}); }, MBS ? 120000 : 30000);
   }
   function load() {
