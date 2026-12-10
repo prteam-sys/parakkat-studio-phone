@@ -19,8 +19,60 @@
   var MB = null, VW = {}, IW = {};                                        // the mailbox (made when first needed), the voice notes waiting for their words, the notes waiting for Claude's clean-up
   function paired() { return !!(KEY || MBS); }
   function mailbox() {
-    if (!MB) { MB = new PKMailbox.Mailbox(MBS); MB.onpush(function (b) { if (!b) return; if (b.kind === "voice_done" && VW[b.id]) VW[b.id](b); else if (b.kind === "interpret_done" && IW[b.id]) IW[b.id](b); else if (b.kind === "chat_done" && S.view === "chat" && S.chat && S.chat.id === b.id) refreshChat(true); }); MB.start(); document.addEventListener("visibilitychange", function () { if (!document.hidden && MB) MB.poke(); }); }
+    if (!MB) { MB = new PKMailbox.Mailbox(MBS); MB.onpush(function (b) { if (!b) return; if (b.kind === "voice_done" && VW[b.id]) VW[b.id](b); else if (b.kind === "interpret_done" && IW[b.id]) IW[b.id](b); else if (b.kind === "chat_done" && S.view === "chat" && S.chat && S.chat.id === b.id) refreshChat(true); if (b.kind === "film_ready") ready(b); }); MB.start(); document.addEventListener("visibilitychange", function () { if (!document.hidden && MB) MB.poke(); }); }
     return MB;
+  }
+
+  /* ---- "a film is ready": a banner (and a notification while the page is in the background); asked for by the person on the Phone tab */
+  function seen(n) { if (n > (S.alertSeq || 0)) { S.alertSeq = n; LS.setItem("pk_seq", n); } }
+  function notify(text) {
+    if (!window.Notification || Notification.permission !== "granted") return;
+    function plain() { try { new Notification("Parakkat Studio", { body: text, tag: "pk-ready" }); } catch (e) {} }
+    try { navigator.serviceWorker.ready.then(function (r) { return r.showNotification("Parakkat Studio", { body: text, tag: "pk-ready", icon: "icon-192.png" }); }).catch(plain); } catch (e) { plain(); }
+  }
+  function ready(ev) {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.seq && !ev.test && ev.seq <= (S.alertSeq || 0)) return;
+    if (ev.seq) seen(ev.seq);
+    var f = (ev.films || [])[0], n = ev.n || 1, text = ev.test ? "Test message: the Studio can reach this phone." : n > 1 ? n + " films are ready" : "A film is ready" + (f && f.name ? ": " + f.name : "");
+    S.films = null; S.filmsAt = 0;
+    var old = document.querySelector(".banner"); if (old) old.remove();
+    var b = h("div", { class: "banner", role: "status" }, h("span", null, text),
+      ev.test ? null : h("button", { class: "btn small primary", onclick: function () { b.remove(); if (n === 1 && f && f.id) openFilm(f.id); else go("films"); } }, n === 1 && f ? "Open" : "Films"),
+      h("button", { class: "btn small", "aria-label": "Dismiss", onclick: function () { b.remove(); } }, "×"));
+    document.body.appendChild(b); setTimeout(function () { if (b.parentNode) b.remove(); }, 30000);
+    if (document.hidden) notify(text);
+    if (S.view === "films") load();
+  }
+  function alertPoll() {                                                  // the same Wi-Fi: ask every half minute while the page is showing (over the internet the PC pushes instead)
+    clearTimeout(S.apT);
+    if (!paired() || MBS || !S.alerts || !S.alerts.page) return;
+    S.apT = setTimeout(function () {
+      if (!document.hidden) call("events", { since: S.alertSeq || 0 }).then(function (r) { (r.events || []).forEach(ready); seen(r.seq || 0); }).catch(function () {});
+      alertPoll();
+    }, 30000);
+  }
+  function alertsInit() {
+    if (!can("alerts")) return;
+    call("alerts").then(function (a) {
+      S.alerts = a; var stored = parseInt(LS.getItem("pk_seq"), 10), since = isNaN(stored) ? a.seq : stored; S.alertSeq = since;          // first time here: nothing old is shown
+      if (a.page && since < a.seq) call("events", { since: since }).then(function (r) { var e = (r.events || []).filter(function (x) { return !x.test; }).pop(); if (e) ready(e); seen(r.seq || a.seq); }).catch(function () {});
+      else seen(a.seq);
+      alertPoll(); render();
+    }).catch(function () {});
+  }
+  function alertsCard() {
+    if (!can("alerts")) return null;
+    var a = S.alerts; if (!a) return h("div", { class: "card" }, h("p", { class: "mute" }, "Loading..."));
+    function set(body) { return call("alerts", body).then(function (r) { S.alerts = r; alertPoll(); render(); }).catch(function (e) { fail(e); render(); }); }
+    var box = h("div", { class: "card" }, h("h3", null, "Tell me when a film is ready"));
+    if (!a.master) box.appendChild(h("p", { class: "mute" }, "This is switched off on the PC (Studio > Setup > Phone link), so nothing will be sent."));
+    box.appendChild(h("label", { class: "row" }, h("span", null, "On this page: a banner, and a notification while the page is open in the background"), h("input", { type: "checkbox", checked: a.page, onchange: function () { var on = this.checked; if (on && window.Notification && Notification.permission === "default") { try { Notification.requestPermission(); } catch (e) {} } set({ page: on }); } })));
+    box.appendChild(h("label", { class: "row" }, h("span", null, "In the free ntfy app: a message even when this page is closed"), h("input", { type: "checkbox", checked: a.app, onchange: function () { set({ app: this.checked }); } })));
+    if (a.app) box.appendChild(h("div", null, h("p", { class: "mute small" }, "1. Install the free ntfy app (Google Play, F-Droid or the App Store). 2. In the app tap + and subscribe to this topic, on the server " + (a.server || "ntfy.sh") + ". 3. Tap the test button below. The message says only \"A film is ready\" (no film name) and tapping it opens this page. Anyone who knows the topic could read those words: keep it to yourself."), h("input", { readonly: true, value: a.topic, onfocus: function () { this.select(); }, "aria-label": "ntfy topic" })));
+    if (a.page || a.app) box.appendChild(h("button", { class: "btn small", onclick: function () { once(this, function () { return call("alerts_test").then(function () { toast("A test message was sent."); }).catch(fail); }); } }, "Send me a test message"));
+    if (a.page && window.Notification && Notification.permission === "denied") box.appendChild(h("p", { class: "mute small" }, "Notifications are blocked for this page in the phone's settings: the banner still shows while the page is open."));
+    return box;
   }
 
   function h(tag, props) {
@@ -43,6 +95,8 @@
       return r.json();
     }).then(function (j) { if (j.error) throw new Error(j.error); return j; });
   }
+  function shotAt(f, t) { var s = (f && f.shots) || []; for (var i = 0; i < s.length; i++) if (t >= s[i][1] - 1e-6 && t < s[i][2] - 1e-6) return { id: s[i][0], n: i + 1, off: t - s[i][1] }; return null; }          // which shot of the film is on screen at second t
+  function secs(at) { var m = /^(\d{1,3}):(\d{2})$/.exec(at || ""); return m ? (+m[1]) * 60 + (+m[2]) : null; }
   function clock(t) { t = Math.max(0, Math.floor(t || 0)); return Math.floor(t / 60) + ":" + ("0" + (t % 60)).slice(-2); }
   function when(ts) { var d = new Date(ts * 1000); return d.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); }
 
@@ -167,6 +221,11 @@
     var f = S.film; if (!f) return h("p", { class: "mute" }, "Loading...");
     var vid = h("video", { controls: true, playsinline: true, preload: "metadata" }), pin = "", pinChip = h("span", { class: "chip" }, "no time pinned");
     var pv = null;
+    var zones = h("div", { class: "zones hide", "aria-hidden": "true" }, h("i", { class: "t" }, "top: Instagram's name and header"), h("i", { class: "b" }, "bottom: caption and buttons"), h("i", { class: "l" }), h("i", { class: "r" })), wrap = h("div", { class: "vwrap" }, vid, zones);
+    var zb = h("button", { class: "btn small hide", onclick: function () { var on = zones.classList.toggle("hide") === false; zb.classList.toggle("on", on); zb.textContent = on ? "Hide safe zones" : "Show safe zones"; } }, "Show safe zones");
+    vid.addEventListener("loadedmetadata", function () { if (vid.videoHeight && Math.abs(vid.videoWidth / vid.videoHeight - 9 / 16) < 0.02) { wrap.classList.add("vert"); zb.classList.remove("hide"); } });
+    var rb = [0.5, 1].map(function (r) { var b = h("button", { class: "btn small" + (r === 1 ? " on" : ""), "aria-label": "Play at " + r + " times the speed", onclick: function () { vid.playbackRate = r; rb.forEach(function (x) { x.classList.toggle("on", x === b); }); } }, r + "×"); return b; });
+    var lp = h("button", { class: "btn small", onclick: function () { vid.loop = !vid.loop; lp.classList.toggle("on", vid.loop); lp.textContent = vid.loop ? "Looping" : "Loop"; } }, "Loop"), ctl = h("div", { class: "ctl" }, rb, lp, zb);
     if (MBS && S.pvId === f.id && S.pvUrl) vid.src = S.pvUrl;
     else if (MBS) {                                                    // over the internet a film is a small copy made on the PC (about 10 MB, a minute to arrive): asked for with a tap, not every time a film is opened
       pv = h("button", { class: "btn wide", onclick: function () {
@@ -174,16 +233,18 @@
         callMB("preview", { id: f.id }, null, 300000).then(function (r) { if (S.pvUrl) URL.revokeObjectURL(S.pvUrl); S.pvUrl = URL.createObjectURL(new Blob([r.blob], { type: r.b.mime || "video/mp4" })); S.pvId = f.id; vid.src = S.pvUrl; pv.remove(); }).catch(function (e) { pv.disabled = false; pv.textContent = "▶ Load a small preview of the film"; fail(e); });
       } }, "▶ Load a small preview of the film");
     } else call("video", { id: f.id }).then(function (r) { vid.src = r.url; }).catch(fail);
-    function setPin(t) { pin = t == null ? "" : clock(t); pinChip.textContent = pin ? "pinned at " + pin : "no time pinned"; }
+    function setPin(t) { pin = t == null ? "" : clock(t); var s = t == null ? null : shotAt(f, Math.floor(t)); pinChip.textContent = pin ? "pinned at " + pin + (s ? " · shot " + s.id + ", " + s.off.toFixed(1) + " s in" : "") : "no time pinned"; }
     var ta = h("textarea", { rows: 3, placeholder: "What should change? (Speak it, or type it)", "aria-label": "Your note" }), lang = h("select", { "aria-label": "Language of your voice note" }, [["", "Any language"], ["ml", "Malayalam"], ["en", "English"], ["hi", "Hindi"], ["ta", "Tamil"]].map(function (o) { return h("option", { value: o[0] }, o[1]); }));
     var sp = voice(ta, function () { return lang.value; }, function () { vid.pause(); setPin(vid.currentTime); });
     var list = h("div", null); (f.notes || []).forEach(function (n) {
       if (n.kind !== "note") return;
-      list.appendChild(h("div", { class: "note" }, h("div", null, n.at ? h("b", null, n.at + " ") : null, n.text), h("div", { class: "mute small" }, n.by + (n.sent ? " · sent to Claude" : ""),
-        n.sent ? null : h("button", { class: "link", onclick: function () { call("note_del", { id: f.id, note: n.id }).then(function () { openFilm(f.id); }).catch(fail); } }, " Delete"))));
+      var sec = secs(n.at), sh = sec == null ? null : shotAt(f, sec);
+      list.appendChild(h("div", { class: "note" + (n.fixed ? " fixed" : "") }, h("div", null, n.at ? h("button", { class: "link at", "aria-label": "Go to " + n.at + " in the film", onclick: function () { if (sec != null && vid.readyState) { vid.currentTime = sec; wrap.scrollIntoView({ block: "center", behavior: "smooth" }); } else toast("Load the film first."); } }, n.at) : null, sh ? h("span", { class: "chip" }, "shot " + sh.id) : null, " ", n.text), h("div", { class: "mute small" }, n.by + (n.sent ? " · sent to Claude" : ""),
+        n.sent ? h("button", { class: "link", onclick: function () { call("note_fix", { id: f.id, note: n.id, fixed: !n.fixed }).then(function () { openFilm(f.id); }).catch(fail); } }, n.fixed ? " ✓ Fixed (undo)" : " Mark fixed")
+          : h("button", { class: "link", onclick: function () { call("note_del", { id: f.id, note: n.id }).then(function () { openFilm(f.id); }).catch(fail); } }, " Delete"))));
     });
     var unsent = (f.notes || []).filter(function (n) { return n.kind === "note" && !n.sent; }).length, vd = (f.notes || []).filter(function (n) { return n.kind === "verdict"; })[0];
-    return h("div", null, h("button", { class: "link", onclick: function () { go("films"); } }, "‹ All films"), h("h2", null, f.name), vid, pv,
+    return h("div", null, h("button", { class: "link", onclick: function () { go("films"); } }, "‹ All films"), h("h2", null, f.name), wrap, ctl, pv,
       h("details", null, h("summary", null, "Quality check"), h("pre", null, f.qc || "(no report)")),
       h("div", { class: "row wrap" }, h("button", { class: "btn" + (vd && vd.ok ? " on" : ""), onclick: function () { once(this, function () { return call("verdict", { id: f.id, ok: true }).then(function () { toast("Marked: looks good."); openFilm(f.id); }).catch(fail); }); } }, "👍 Looks good"),
         h("button", { class: "btn" + (vd && !vd.ok ? " on" : ""), onclick: function () { once(this, function () { return call("verdict", { id: f.id, ok: false }).then(function () { toast("Marked: needs changes."); openFilm(f.id); }).catch(fail); }); } }, "✏ Needs changes")),
@@ -213,7 +274,7 @@
     return h("div", null, h("h2", null, "This phone"), h("div", { class: "card" }, h("p", null, "Paired with ", h("b", null, S.hello ? S.hello.pc : PC || "the Studio"), S.hello ? " as " + S.hello.device : "", MBS ? " over the internet." : " on this Wi-Fi."), h("p", { class: "mute" }, "Studio version " + (S.hello ? S.hello.version : "")),
       MBS ? h("p", { class: "mute" }, "Everything is locked with a key only this phone and your PC hold, and passes through a free public relay (ntfy.sh). The relay can see that messages exist, and when, and how large: never a word, a note or a film. A voice note is turned into text on your PC. Notes are only sent to Claude when you press the button.")
         : h("p", { class: "mute" }, "Everything you speak is turned into text on the PC; the sound never goes to the internet. Notes are only sent to Claude when you press the button."),
-      h("button", { class: "btn", onclick: function () { if (confirm("Forget the Studio on this phone? You will need a new pairing link.")) { ["pk_key", "pk_mb", "pk_pc"].forEach(function (k) { LS.removeItem(k); }); KEY = ""; MBS = ""; if (MB) MB.stop(); MB = null; render(); } } }, "Forget the Studio on this phone")));
+      alertsCard(), h("button", { class: "btn", onclick: function () { if (confirm("Forget the Studio on this phone? You will need a new pairing link.")) { ["pk_key", "pk_mb", "pk_pc"].forEach(function (k) { LS.removeItem(k); }); KEY = ""; MBS = ""; if (MB) MB.stop(); MB = null; render(); } } }, "Forget the Studio on this phone")));
   }
 
   /* ---- plumbing */
@@ -236,6 +297,6 @@
   function go(v) { S.seq = (S.seq || 0) + 1; S.view = v; if (v === "films" && !(MBS && S.films && Date.now() - (S.filmsAt || 0) < 60000)) S.films = null; render(); load(); }          // over the internet the film list is kept a minute: every request counts against the free relay
   function openFilm(id) { var q = S.seq = (S.seq || 0) + 1; S.view = "film"; S.film = null; render(); call("film", { id: id }).then(function (r) { if (q !== S.seq) return; S.film = r; render(); }).catch(function (e) { if (q !== S.seq) return; S.view = "films"; render(); fail(e); }); }
   render();
-  if (paired()) { call("hello").then(function (r) { S.hello = r; render(); }).catch(fail); load(); }
+  if (paired()) { call("hello").then(function (r) { S.hello = r; render(); alertsInit(); }).catch(fail); load(); }
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(function () {});
 })();
