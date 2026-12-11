@@ -61,6 +61,16 @@
       alertPoll(); render();
     }).catch(function () {});
   }
+  function webpush(on, key) {                                             // this browser's own notifications, sent by the PC itself (Web Push): the sign-up goes to the PC like any other request
+    return Promise.resolve(on ? Notification.requestPermission() : "granted").then(function (p) {          // asked first, straight from the tap (an iPhone asks only then)
+      if (p !== "granted") throw new Error("Notifications are blocked for this page. Allow them in the phone's settings, then try again.");
+      return navigator.serviceWorker.ready;
+    }).then(function (reg) {
+      return reg.pushManager.getSubscription().then(function (s) { return s && s.unsubscribe(); }).then(function () {
+        return on ? reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: PKMailbox.unb64u(key) }).then(function (s) { var j = s.toJSON(); return { endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth }; }) : false;
+      });
+    });
+  }
   function alertsCard() {
     if (!can("alerts")) return null;
     var a = S.alerts; if (!a) return h("div", { class: "card" }, h("p", { class: "mute" }, "Loading..."));
@@ -70,7 +80,11 @@
     box.appendChild(h("label", { class: "row" }, h("span", null, "On this page: a banner, and a notification while the page is open in the background"), h("input", { type: "checkbox", checked: a.page, onchange: function () { var on = this.checked; if (on && window.Notification && Notification.permission === "default") { try { Notification.requestPermission(); } catch (e) {} } set({ page: on }); } })));
     box.appendChild(h("label", { class: "row" }, h("span", null, "In the free ntfy app: a message even when this page is closed"), h("input", { type: "checkbox", checked: a.app, onchange: function () { set({ app: this.checked }); } })));
     if (a.app) box.appendChild(h("div", null, h("p", { class: "mute small" }, "1. Install the free ntfy app (Google Play, F-Droid or the App Store). 2. In the app tap + and subscribe to this topic, on the server " + (a.server || "ntfy.sh") + ". 3. Tap the test button below. The message says only \"A film is ready\" (no film name) and tapping it opens this page. Anyone who knows the topic could read those words: keep it to yourself."), h("input", { readonly: true, value: a.topic, onfocus: function () { this.select(); }, "aria-label": "ntfy topic" })));
-    if (a.page || a.app) box.appendChild(h("button", { class: "btn small", onclick: function () { once(this, function () { return call("alerts_test").then(function () { toast("A test message was sent."); }).catch(fail); }); } }, "Send me a test message"));
+    if (a.vapid && window.isSecureContext && "serviceWorker" in navigator && window.PushManager && window.Notification) {          // https only (the internet page): a plain-http page cannot sign up
+      box.appendChild(h("label", { class: "row" }, h("span", null, "As a phone notification, even when this page is closed (no app needed)"), h("input", { type: "checkbox", checked: a.push, onchange: function () { webpush(this.checked, a.vapid).then(function (p) { return set({ push: p }); }).catch(function (e) { toast(e.message || "Notifications could not be switched on here."); render(); }); } })));
+      box.appendChild(h("p", { class: "mute small" }, "On an iPhone this works only after Share > Add to Home Screen (iOS 16.4 or newer), with the Studio opened from that icon."));
+    }
+    if (a.page || a.app || a.push) box.appendChild(h("button", { class: "btn small", onclick: function () { once(this, function () { return call("alerts_test").then(function () { toast("A test message was sent."); }).catch(fail); }); } }, "Send me a test message"));
     if (a.page && window.Notification && Notification.permission === "denied") box.appendChild(h("p", { class: "mute small" }, "Notifications are blocked for this page in the phone's settings: the banner still shows while the page is open."));
     return box;
   }
@@ -217,31 +231,93 @@
     });
     return box;
   }
+  function place(x, y) { var v = y < 1 / 3 ? "top" : y > 2 / 3 ? "bottom" : "middle", z = x < 1 / 3 ? "left" : x > 2 / 3 ? "right" : "centre"; return v === "middle" && z === "centre" ? "centre" : v + " " + z; }          // the same words the PC gives Claude
   function film() {
     var f = S.film; if (!f) return h("p", { class: "mute" }, "Loading...");
-    var vid = h("video", { controls: true, playsinline: true, preload: "metadata" }), pin = "", pinChip = h("span", { class: "chip" }, "no time pinned");
-    var pv = null;
-    var zones = h("div", { class: "zones hide", "aria-hidden": "true" }, h("i", { class: "t" }, "top: Instagram's name and header"), h("i", { class: "b" }, "bottom: caption and buttons"), h("i", { class: "l" }), h("i", { class: "r" })), wrap = h("div", { class: "vwrap" }, vid, zones);
+    var rv = can("review"), vid = h("video", { controls: true, playsinline: true, preload: "metadata" }), pin = "", pinChip = h("span", { class: "chip" }, "no time pinned");
+    var pv = null, ver = "", bns = [];
+    var zones = h("div", { class: "zones hide", "aria-hidden": "true" }, h("i", { class: "t" }, "top: Instagram's name and header"), h("i", { class: "b" }, "bottom: caption and buttons"), h("i", { class: "l" }), h("i", { class: "r" }));
+    var cv = h("canvas", { class: "mark", "aria-hidden": "true" }), wrap = h("div", { class: "vwrap" }, vid, zones, cv), mark = { spot: null, draw: [], mode: "" }, cur = null, tl = h("span", { class: "row wrap" });
     var zb = h("button", { class: "btn small hide", onclick: function () { var on = zones.classList.toggle("hide") === false; zb.classList.toggle("on", on); zb.textContent = on ? "Hide safe zones" : "Show safe zones"; } }, "Show safe zones");
     vid.addEventListener("loadedmetadata", function () { if (vid.videoHeight && Math.abs(vid.videoWidth / vid.videoHeight - 9 / 16) < 0.02) { wrap.classList.add("vert"); zb.classList.remove("hide"); } });
     var rb = [0.5, 1].map(function (r) { var b = h("button", { class: "btn small" + (r === 1 ? " on" : ""), "aria-label": "Play at " + r + " times the speed", onclick: function () { vid.playbackRate = r; rb.forEach(function (x) { x.classList.toggle("on", x === b); }); } }, r + "×"); return b; });
-    var lp = h("button", { class: "btn small", onclick: function () { vid.loop = !vid.loop; lp.classList.toggle("on", vid.loop); lp.textContent = vid.loop ? "Looping" : "Loop"; } }, "Loop"), ctl = h("div", { class: "ctl" }, rb, lp, zb);
-    if (MBS && S.pvId === f.id && S.pvUrl) vid.src = S.pvUrl;
+    /* Before / Now: the PC keeps a small copy of the version before the latest render; switching keeps the time point */
+    function src(v) {
+      if (!MBS) return call("video", v === "before" ? { id: f.id, before: true } : { id: f.id }).then(function (r) { return r.url; });
+      var k = v === "before" ? "pvB" : "pvUrl", ki = k + "Id";
+      if (S[k] && S[ki] === f.id) return Promise.resolve(S[k]);
+      return callMB("preview", v === "before" ? { id: f.id, before: true } : { id: f.id }, null, 300000).then(function (r) { if (S[k]) URL.revokeObjectURL(S[k]); S[k] = URL.createObjectURL(new Blob([r.blob], { type: r.b.mime || "video/mp4" })); S[ki] = f.id; return S[k]; });
+    }
+    function show(v) {
+      var t = vid.currentTime || 0, play = ver && !vid.paused;
+      return src(v).then(function (u) {
+        if (ver) vid.addEventListener("loadedmetadata", function () { try { vid.currentTime = t; } catch (e) { /* not seekable yet */ } if (play) vid.play().catch(function () {}); paint(); }, { once: true });
+        ver = v; vid.src = u; bns.forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-v") === v); }); if (pv) pv.remove();
+      });
+    }
+    if (rv && f.before) bns = [["before", "Before (" + f.before + ")"], ["now", "Now"]].map(function (o) { var b = h("button", { class: "btn small", "data-v": o[0], "aria-label": o[0] === "before" ? "The film as it was before its latest render" : "The film as it is now", onclick: function () { if (ver !== o[0]) once(b, function () { return show(o[0]).catch(fail); }); } }, o[1]); return b; });
+    var lp = h("button", { class: "btn small", onclick: function () { vid.loop = !vid.loop; lp.classList.toggle("on", vid.loop); lp.textContent = vid.loop ? "Looping" : "Loop"; } }, "Loop"), ctl = h("div", { class: "ctl" }, rb, lp, zb, bns);
+    if (MBS && S.pvUrlId === f.id && S.pvUrl) show("now");
     else if (MBS) {                                                    // over the internet a film is a small copy made on the PC (about 10 MB, a minute to arrive): asked for with a tap, not every time a film is opened
       pv = h("button", { class: "btn wide", onclick: function () {
         pv.disabled = true; pv.textContent = "The PC is making a small preview... (about a minute)";
-        callMB("preview", { id: f.id }, null, 300000).then(function (r) { if (S.pvUrl) URL.revokeObjectURL(S.pvUrl); S.pvUrl = URL.createObjectURL(new Blob([r.blob], { type: r.b.mime || "video/mp4" })); S.pvId = f.id; vid.src = S.pvUrl; pv.remove(); }).catch(function (e) { pv.disabled = false; pv.textContent = "▶ Load a small preview of the film"; fail(e); });
+        show("now").catch(function (e) { pv.disabled = false; pv.textContent = "▶ Load a small preview of the film"; fail(e); });
       } }, "▶ Load a small preview of the film");
-    } else call("video", { id: f.id }).then(function (r) { vid.src = r.url; }).catch(fail);
-    function setPin(t) { pin = t == null ? "" : clock(t); var s = t == null ? null : shotAt(f, Math.floor(t)); pinChip.textContent = pin ? "pinned at " + pin + (s ? " · shot " + s.id + ", " + s.off.toFixed(1) + " s in" : "") : "no time pinned"; }
+    } else show("now").catch(fail);
+    /* a spot or a few strokes on the paused picture, kept as shares of the picture (0-1) so they fit any screen; drawn again when the film is at that second */
+    function box() { var w = cv.clientWidth, hh = cv.clientHeight, vw = vid.videoWidth || w, vh = vid.videoHeight || hh, k = Math.min(w / vw, hh / vh) || 1; return { l: (w - vw * k) / 2, t: (hh - vh * k) / 2, w: vw * k, h: vh * k }; }
+    function at(e) { var r = cv.getBoundingClientRect(), b = box(), c = function (v) { return Math.round(Math.min(1, Math.max(0, v)) * 1000) / 1000; }; return [c((e.clientX - r.left - b.l) / b.w), c((e.clientY - r.top - b.t) / b.h)]; }
+    function points() { return mark.draw.reduce(function (a, s) { return a + s.length; }, 0); }
+    function paint() {
+      var d = window.devicePixelRatio || 1, w = cv.clientWidth, hh = cv.clientHeight; if (!w || !hh) return;
+      if (cv.width !== Math.round(w * d) || cv.height !== Math.round(hh * d)) { cv.width = Math.round(w * d); cv.height = Math.round(hh * d); }
+      var g = cv.getContext("2d"), b = box(), now = Math.floor(vid.currentTime || 0); g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, w, hh); g.lineCap = g.lineJoin = "round"; g.lineWidth = Math.max(3, b.w / 110);
+      function one(x, y, s) {
+        g.strokeStyle = "#ff2828"; (s || []).forEach(function (st) { g.beginPath(); st.forEach(function (p, k) { g[k ? "lineTo" : "moveTo"](b.l + p[0] * b.w, b.t + p[1] * b.h); }); if (st.length === 1) g.lineTo(b.l + st[0][0] * b.w + 0.5, b.t + st[0][1] * b.h); g.stroke(); });
+        if (x != null) { g.strokeStyle = "#ffd600"; g.beginPath(); g.arc(b.l + x * b.w, b.t + y * b.h, Math.max(10, b.w / 16), 0, Math.PI * 2); g.stroke(); }
+      }
+      (f.notes || []).forEach(function (n) { if (n.kind === "note" && secs(n.at) === now && (n.x != null || n.draw)) one(n.x, n.y, n.draw); });
+      if (pin && secs(pin) === now) one(mark.spot && mark.spot[0], mark.spot && mark.spot[1], mark.draw);
+    }
+    ["seeked", "timeupdate", "loadedmetadata"].forEach(function (e) { vid.addEventListener(e, paint); });
+    function chip() { var s = pin ? shotAt(f, secs(pin)) : null; pinChip.textContent = pin ? "pinned at " + pin + (s ? " · shot " + s.id + ", " + s.off.toFixed(1) + " s in" : "") + (mark.spot ? " · " + place(mark.spot[0], mark.spot[1]) : "") + (mark.draw.length ? " · drawing" : "") : "no time pinned"; }
+    function setPin(t) { var p = t == null ? "" : clock(t); if (p !== pin) { mark.spot = null; mark.draw = []; } pin = p; chip(); tools(); paint(); }          // a spot belongs to its second: a new time clears it
+    function setMode(m) {
+      mark.mode = m; cv.classList.toggle("on", !!m);
+      if (m) { vid.pause(); var t = Math.floor(vid.currentTime || 0); vid.currentTime = t; setPin(t); toast(m === "pin" ? "Tap the spot on the picture." : "Draw on the picture with your finger, then tap Done."); }
+      tools(); paint();
+    }
+    function tools() {
+      tl.textContent = ""; if (!rv) return;
+      tl.appendChild(h("button", { class: "btn small" + (mark.mode === "pin" ? " on" : ""), onclick: function () { setMode(mark.mode === "pin" ? "" : "pin"); } }, "📍 Tap the picture"));
+      tl.appendChild(h("button", { class: "btn small" + (mark.mode === "draw" ? " on" : ""), onclick: function () { setMode(mark.mode === "draw" ? "" : "draw"); } }, mark.mode === "draw" ? "✓ Done drawing" : "✏ Draw on it"));
+      if (mark.spot || mark.draw.length) tl.appendChild(h("button", { class: "btn small", onclick: function () { mark.spot = null; mark.draw = []; chip(); tools(); paint(); } }, "Clear"));
+    }
+    cv.addEventListener("pointerdown", function (e) {
+      if (!mark.mode) return; e.preventDefault(); var p = at(e);
+      if (mark.mode === "pin") { mark.spot = p; setMode(""); }
+      else if (mark.draw.length < 8 && points() < 400) { cur = [p]; mark.draw.push(cur); try { cv.setPointerCapture(e.pointerId); } catch (x) { /* fine without */ } }
+      else toast("That is as much drawing as one note can carry.");
+      chip(); paint();
+    });
+    cv.addEventListener("pointermove", function (e) { if (!cur) return; var p = at(e), q = cur[cur.length - 1]; if (Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) > 0.012 && points() < 400) { cur.push(p); paint(); } });          // points close together are dropped: a stroke stays small
+    cv.addEventListener("pointerup", function () { if (cur) { cur = null; tools(); } }); cv.addEventListener("pointercancel", function () { cur = null; });
+    tools();
     var ta = h("textarea", { rows: 3, placeholder: "What should change? (Speak it, or type it)", "aria-label": "Your note" }), lang = h("select", { "aria-label": "Language of your voice note" }, [["", "Any language"], ["ml", "Malayalam"], ["en", "English"], ["hi", "Hindi"], ["ta", "Tamil"]].map(function (o) { return h("option", { value: o[0] }, o[1]); }));
     var sp = voice(ta, function () { return lang.value; }, function () { vid.pause(); setPin(vid.currentTime); });
+    function replyForm(n, holder) {
+      if (holder.querySelector("input")) return;
+      var inp = h("input", { type: "text", maxlength: 800, placeholder: "Your reply", "aria-label": "Your reply" });
+      holder.appendChild(h("div", { class: "row" }, inp, h("button", { class: "btn small primary", onclick: function () { var t = inp.value.trim(); if (!t) return toast("Write a reply first."); once(this, function () { return call("note_reply", { id: f.id, note: n.id, text: t }).then(function () { openFilm(f.id); }).catch(fail); }); } }, "Send"))); inp.focus();
+    }
     var list = h("div", null); (f.notes || []).forEach(function (n) {
       if (n.kind !== "note") return;
-      var sec = secs(n.at), sh = sec == null ? null : shotAt(f, sec);
-      list.appendChild(h("div", { class: "note" + (n.fixed ? " fixed" : "") }, h("div", null, n.at ? h("button", { class: "link at", "aria-label": "Go to " + n.at + " in the film", onclick: function () { if (sec != null && vid.readyState) { vid.currentTime = sec; wrap.scrollIntoView({ block: "center", behavior: "smooth" }); } else toast("Load the film first."); } }, n.at) : null, sh ? h("span", { class: "chip" }, "shot " + sh.id) : null, " ", n.text), h("div", { class: "mute small" }, n.by + (n.sent ? " · sent to Claude" : ""),
+      var sec = secs(n.at), sh = sec == null ? null : shotAt(f, sec), rp = h("div", null, (n.replies || []).map(function (r) { return h("div", { class: "reply" }, h("span", { class: "mute small" }, r.by + ": "), r.text); }));
+      list.appendChild(h("div", { class: "note" + (n.fixed ? " fixed" : "") }, h("div", null, n.at ? h("button", { class: "link at", "aria-label": "Go to " + n.at + " in the film", onclick: function () { if (sec != null && vid.readyState) { vid.currentTime = sec; paint(); wrap.scrollIntoView({ block: "center", behavior: "smooth" }); } else toast("Load the film first."); } }, n.at) : null, sh ? h("span", { class: "chip" }, "shot " + sh.id) : null,
+        n.draw ? h("span", { class: "chip" }, "✏ drawing") : n.x != null ? h("span", { class: "chip" }, "📍 " + place(n.x, n.y)) : null, " ", n.text), rp, h("div", { class: "mute small" }, n.by + (n.sent ? " · sent to Claude" : ""),
         n.sent ? h("button", { class: "link", onclick: function () { call("note_fix", { id: f.id, note: n.id, fixed: !n.fixed }).then(function () { openFilm(f.id); }).catch(fail); } }, n.fixed ? " ✓ Fixed (undo)" : " Mark fixed")
-          : h("button", { class: "link", onclick: function () { call("note_del", { id: f.id, note: n.id }).then(function () { openFilm(f.id); }).catch(fail); } }, " Delete"))));
+          : h("button", { class: "link", onclick: function () { call("note_del", { id: f.id, note: n.id }).then(function () { openFilm(f.id); }).catch(fail); } }, " Delete"),
+        rv ? h("button", { class: "link", onclick: function () { replyForm(n, rp); } }, " Reply") : null)));
     });
     var unsent = (f.notes || []).filter(function (n) { return n.kind === "note" && !n.sent; }).length, vd = (f.notes || []).filter(function (n) { return n.kind === "verdict"; })[0];
     return h("div", null, h("button", { class: "link", onclick: function () { go("films"); } }, "‹ All films"), h("h2", null, f.name), wrap, ctl, pv,
@@ -249,8 +325,8 @@
       h("div", { class: "row wrap" }, h("button", { class: "btn" + (vd && vd.ok ? " on" : ""), onclick: function () { once(this, function () { return call("verdict", { id: f.id, ok: true }).then(function () { toast("Marked: looks good."); openFilm(f.id); }).catch(fail); }); } }, "👍 Looks good"),
         h("button", { class: "btn" + (vd && !vd.ok ? " on" : ""), onclick: function () { once(this, function () { return call("verdict", { id: f.id, ok: false }).then(function () { toast("Marked: needs changes."); openFilm(f.id); }).catch(fail); }); } }, "✏ Needs changes")),
       h("h3", null, "Notes"), list, unsent || (f.notes || []).some(function (n) { return n.kind === "note"; }) ? null : h("p", { class: "mute" }, "No notes yet."),
-      h("div", { class: "card" }, h("div", { class: "row wrap" }, pinChip, h("button", { class: "btn small", onclick: function () { setPin(vid.currentTime); } }, "Pin the time shown"), h("button", { class: "btn small", onclick: function () { setPin(null); } }, "No time")), ta, h("div", { class: "row wrap" }, sp, lang, can("interpret") ? tidy(ta, f.id, lang) : null),
-        h("button", { class: "btn primary", onclick: function () { once(this, function () { return call("note", { id: f.id, text: ta.value, at: pin }).then(function () { toast("Note saved."); openFilm(f.id); }).catch(fail); }); } }, "Save note")),
+      h("div", { class: "card" }, h("div", { class: "row wrap" }, pinChip, h("button", { class: "btn small", onclick: function () { setPin(vid.currentTime); } }, "Pin the time shown"), h("button", { class: "btn small", onclick: function () { setPin(null); } }, "No time")), tl, ta, h("div", { class: "row wrap" }, sp, lang, can("interpret") ? tidy(ta, f.id, lang) : null),
+        h("button", { class: "btn primary", onclick: function () { once(this, function () { return call("note", { id: f.id, text: ta.value, at: pin, x: mark.spot ? mark.spot[0] : undefined, y: mark.spot ? mark.spot[1] : undefined, draw: mark.draw.length ? mark.draw : undefined }).then(function () { toast("Note saved."); openFilm(f.id); }).catch(fail); }); } }, "Save note")),
       can("chat") ? h("button", { class: "btn wide", onclick: function () { openChat(f.id); } }, "💬 Talk to Claude about this film") : null,
       unsent ? h("button", { class: "btn primary wide", onclick: function () { if (!confirm("Send " + unsent + " note(s) to Claude now? Claude will start working on this film.")) return; once(this, function () { return call("send_notes", { id: f.id }).then(function (r) { toast(r.message); openFilm(f.id); }).catch(fail); }); } }, "Send " + unsent + " note" + (unsent > 1 ? "s" : "") + " to Claude") : null);
   }
