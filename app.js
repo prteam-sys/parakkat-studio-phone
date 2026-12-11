@@ -115,6 +115,7 @@
   function when(ts) { var d = new Date(ts * 1000); return d.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); }
 
   /* ---- a spoken note: record (or pick a recording) -> the Studio turns it into text on the PC -> the words land in the box to be checked */
+  var KEYMIC = "Tap the 🎤 on your keyboard and speak: the words appear in the box as you talk.";
   function voice(box, lang, onStart) {
     var recorder = null, chunks = [], stopper = 0;
     var ok = window.isSecureContext && navigator.mediaDevices && window.MediaRecorder;
@@ -143,16 +144,15 @@
         }).catch(function (e) { busy(false); fail(e); });
       }; fr.readAsDataURL(blob);
     }
-    if (!ok) {                                                   // a plain http page (the same Wi-Fi) cannot use the microphone: the phone's own recorder is used instead
-      var f = h("input", { type: "file", accept: "audio/*", capture: "microphone", class: "hide" });
-      f.onchange = function () { var x = f.files[0]; if (!x) return; if (x.size > 5 * 1024 * 1024) { toast("That recording is too long. Keep a voice note under about two minutes."); f.value = ""; return; } if (onStart) onStart(); var e = (x.name.split(".").pop() || "").toLowerCase(); send(x, e === x.name.toLowerCase() || !e ? "m4a" : e); f.value = ""; };
-      btn.textContent = label = "🎙 Record or pick a voice note"; btn.onclick = function () { f.click(); }; return h("span", null, btn, f);
+    if (!ok) {                                                   // this page cannot record (the plain http Wi-Fi link, an app's built-in browser): never a file picker, it opens the camera on an iPhone; the keyboard's own mic types the words in
+      btn.onclick = function () { if (onStart) onStart(); box.focus(); toast(KEYMIC); }; return btn;
     }
+    btn.textContent = label = "🎙 Record";                     // records here, the PC writes the words (the way for Malayalam on an iPhone, whose keyboard cannot)
     btn.onclick = function () {
       if (recorder) { if (recorder.state === "recording") recorder.stop(); return; }
       navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
         var mt = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"].filter(function (t) { return MediaRecorder.isTypeSupported(t); })[0] || "";
-        try { recorder = new MediaRecorder(s, mt ? { mimeType: mt } : {}); } catch (e) { s.getTracks().forEach(function (t) { t.stop(); }); toast("This phone's browser cannot record here. Use the phone's own recorder and pick the file."); return; }
+        try { recorder = new MediaRecorder(s, mt ? { mimeType: mt } : {}); } catch (e) { s.getTracks().forEach(function (t) { t.stop(); }); toast(KEYMIC); return; }
         chunks = []; if (onStart) onStart();
         recorder.ondataavailable = function (e) { if (e.data.size) chunks.push(e.data); };
         recorder.onstop = function () { s.getTracks().forEach(function (t) { t.stop(); }); clearTimeout(stopper); var type = recorder.mimeType || mt || "audio/webm"; recorder = null; send(new Blob(chunks, { type: type }), type.indexOf("mp4") >= 0 ? "mp4" : type.indexOf("ogg") >= 0 ? "ogg" : "webm"); };
@@ -190,7 +190,7 @@
   function langSelect() { return h("select", { "aria-label": "Language of your voice note" }, [["", "Any language"], ["ml", "Malayalam"], ["en", "English"], ["hi", "Hindi"], ["ta", "Tamil"]].map(function (o) { return h("option", { value: o[0] }, o[1]); })); }
   function chat() {
     var c = S.chat; if (!c) return h("p", { class: "mute" }, "Loading...");
-    var ta = h("textarea", { rows: 4, placeholder: "Tell Claude what to change... (speak it, or type it)", "aria-label": "Your message to Claude" }), lang = langSelect(); ta.value = S.draft || ""; ta.oninput = function () { S.draft = ta.value; };
+    var ta = h("textarea", { rows: 4, placeholder: "Tell Claude what to change... Type it, or tap 🎤 on your keyboard and speak", "aria-label": "Your message to Claude" }), lang = langSelect(); ta.value = S.draft || ""; ta.oninput = function () { S.draft = ta.value; };
     var sp = voice(ta, function () { return lang.value; }, null), log = h("div", { class: "chatlog" });
     c.messages.forEach(function (m) { log.appendChild(h("div", { class: "msg " + (m.role === "you" ? "me" : "ai") }, h("div", { class: "mute small" }, m.role === "you" ? "You" : "Claude"), h("div", { class: "txt" }, m.text))); });
     if (!c.messages.length) log.appendChild(h("p", { class: "mute" }, "Nothing said yet."));
@@ -303,7 +303,7 @@
     cv.addEventListener("pointermove", function (e) { if (!cur) return; var p = at(e), q = cur[cur.length - 1]; if (Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) > 0.012 && points() < 400) { cur.push(p); paint(); } });          // points close together are dropped: a stroke stays small
     cv.addEventListener("pointerup", function () { if (cur) { cur = null; tools(); } }); cv.addEventListener("pointercancel", function () { cur = null; });
     tools();
-    var ta = h("textarea", { rows: 3, placeholder: "What should change? (Speak it, or type it)", "aria-label": "Your note" }), lang = h("select", { "aria-label": "Language of your voice note" }, [["", "Any language"], ["ml", "Malayalam"], ["en", "English"], ["hi", "Hindi"], ["ta", "Tamil"]].map(function (o) { return h("option", { value: o[0] }, o[1]); }));
+    var ta = h("textarea", { rows: 3, placeholder: "What should change? Type it, or tap 🎤 on your keyboard and speak", "aria-label": "Your note" }), lang = h("select", { "aria-label": "Language of your voice note" }, [["", "Any language"], ["ml", "Malayalam"], ["en", "English"], ["hi", "Hindi"], ["ta", "Tamil"]].map(function (o) { return h("option", { value: o[0] }, o[1]); }));
     var sp = voice(ta, function () { return lang.value; }, function () { vid.pause(); setPin(vid.currentTime); });
     function replyForm(n, holder) {
       if (holder.querySelector("input")) return;
